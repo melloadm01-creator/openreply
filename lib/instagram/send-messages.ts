@@ -280,3 +280,25 @@ export async function sendCommentReply({
   if (!result?.data?.commentId) throw new ZernioDeliveryUnconfirmedError();
   return { id: result.data.commentId };
 }
+
+/** DM com até 3 botões de resposta (funil). Só no Zernio, que é o provedor em uso. */
+export async function sendDirectMessageWithButtons({
+  context,
+  userId,
+  text,
+  buttons,
+}: {
+  context: InstagramContext;
+  userId: string;
+  text: string;
+  buttons: { title: string; payload: string }[];
+}) {
+  // ponytail: sem caminho META, adicionar quando houver conta conectada direto na Meta.
+  if (context.provider === "META") throw new Error("Funil com botões só existe no Zernio.");
+  return sendZernioMessage({
+    context,
+    recipientId: userId,
+    text,
+    buttons: buttons.slice(0, 3).map((b) => ({ type: "postback" as const, title: b.title.slice(0, 20), payload: b.payload })),
+  });
+}

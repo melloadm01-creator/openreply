@@ -29,6 +29,7 @@ import {
   sendCommentReply,
   sendDirectMessage,
   sendDirectMessageWithButton,
+  sendDirectMessageWithButtons,
   sendDirectMessageWithLinkButton,
   sendPrivateReply,
   sendPrivateReplyWithButton,
@@ -40,6 +41,7 @@ import {
   type InstagramContext,
 } from "@/lib/instagram/provider";
 import { matchKeywords } from "@/lib/utils/keyword-matcher";
+import { funilStep, isFunilStart, type FunilStep } from "@/lib/funil/dmello";
 import { reserveDMSlot, releaseDMSlot } from "@/lib/utils/rate-limiter";
 import {
   releaseWorkspaceDMReservation,
@@ -1007,6 +1009,12 @@ async function logButtonStep(
 async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
   const { instagramAccountId, userId, payload, fallback } = job.data;
 
+  const funil = funilStep(payload);
+  if (funil) {
+    await sendFunilStep(job.data, userId, funil, job.id);
+    return;
+  }
+
   const isDecline = payload.startsWith("decline:");
   const isFollowCheck = payload.startsWith("followcheck:");
   if (!isDecline && !isFollowCheck && !payload.startsWith("reveal:")) return;
@@ -1468,8 +1476,54 @@ async function processFollowUp(job: Job<ProcessFollowUpJob>): Promise<void> {
  * comments) and delivers the reveal directly, honouring the follow gate.
  * Dedup is per inbound message id, so each message triggers at most one reply.
  */
+// Funil do "dmello" (DM com botões). Um envio por job: o jobId do BullMQ já é
+// único por mensagem/toque, e sendPostbackOnce segura reentrega do mesmo job.
+async function sendFunilStep(
+  data: { instagramAccountId: string; accountConnectionId?: string },
+  userId: string,
+  step: FunilStep,
+  jobId: string | undefined
+): Promise<void> {
+  const account = await prisma.instagramAccount.findFirst({
+    where: {
+      instagramId: data.instagramAccountId,
+      ...(data.accountConnectionId ? { id: data.accountConnectionId } : {}),
+    },
+  });
+  if (!account || !hasInstagramCredentials(account)) return;
+  const context = await createInstagramContext(account, `${jobId}:funil`);
+  const name = await resolveRecipientName({
+    context,
+    workspaceId: account.workspaceId,
+    recipientId: userId,
+  });
+  const text = name ? step.text.replace("{username}", name) : step.text.replace(", {username}", "");
+  await sendPostbackOnce({
+    operationId: `funil_${jobId}`,
+    send: () =>
+      step.buttons
+        ? sendDirectMessageWithButtons({
+            context,
+            userId,
+            text,
+            buttons: step.buttons.map((b) => ({ title: b.title, payload: `funil:${b.next}` })),
+          })
+        : sendDirectMessage({
+            context,
+            instagramAccountId: data.instagramAccountId,
+            userId,
+            message: text,
+          }),
+  });
+}
+
 async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
   const { instagramAccountId, messageId, messageText, senderId } = job.data;
+
+  if (isFunilStart(messageText)) {
+    await sendFunilStep(job.data, senderId, funilStep("funil:inicio")!, job.id);
+    return;
+  }
 
   const automations = await prisma.automation.findMany({
     where: {
